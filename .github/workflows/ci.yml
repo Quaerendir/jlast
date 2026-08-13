@@ -1,0 +1,25 @@
+name: ci
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y shellcheck
+          shellcheck -s sh jlast tests/run.sh
+      - name: posix sh syntax (dash)
+        run: dash -n jlast && dash -n tests/run.sh
+      - name: tests on mawk
+        run: |
+          sudo update-alternatives --set awk /usr/bin/mawk
+          sh tests/run.sh
+      - name: tests on gawk
+        run: |
+          sudo apt-get install -y gawk
+          sudo update-alternatives --set awk /usr/bin/gawk
+          sh tests/run.sh
+      - name: python variant compiles
+        run: python3 -m py_compile contrib/jlast.py

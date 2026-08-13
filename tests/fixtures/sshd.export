@@ -1,0 +1,7 @@
+__REALTIME_TIMESTAMP=1754035200000000
+_PID=4711
+MESSAGE=Accepted publickey for kos from 10.0.0.5 port 41234 ssh2: ED25519 SHA256:abcdef
+
+__REALTIME_TIMESTAMP=1754038800000000
+_PID=4999
+MESSAGE=Accepted password for root from 192.168.3.99 port 5522 ssh2

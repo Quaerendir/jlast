@@ -1,0 +1,16 @@
+#!/bin/sh
+# stub: serves fixtures instead of a real journal, but honours MESSAGE_ID=
+# matches from argv the way journalctl would (same field = OR).
+case "$*" in
+  *"--output-fields=MESSAGE,_PID"*) cat "${JLAST_FIXTURES:?}/sshd.export"; exit 0 ;;
+esac
+ids=""
+for a in "$@"; do
+  case "$a" in MESSAGE_ID=*) ids="$ids ${a#MESSAGE_ID=}" ;; esac
+done
+awk -v ids=" $ids " 'BEGIN{RS="";FS="\n"}
+{
+  mid=""
+  for (i=1;i<=NF;i++) if ($i ~ /^MESSAGE_ID=/) mid=substr($i,12)
+  if (ids ~ /^ *$/ || index(ids, " " mid " ")) print $0 "\n"
+}' "${JLAST_FIXTURES:?}/logind.export"

@@ -1,0 +1,5 @@
+#!/bin/sh
+case "$1" in
+  list-sessions) echo "42 1000 marek seat0 tty2" ;;
+  show-session)  printf 'TTY=tty2\nRemoteHost=\n' ;;
+esac

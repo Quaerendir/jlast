@@ -1,0 +1,259 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# jlast - last(1) replacement backed by the systemd journal.
+# POSIX sh + awk, no runtime dependencies beyond systemd and coreutils.
+# Author: Quaerendir
+#
+# Records are selected by MESSAGE_ID (sd-messages.h): a stable ABI, indexed by
+# journald, and immune to wording changes across systemd releases:
+#   8d45620c1a4348dbb17410da57c60c66  SD_MESSAGE_SESSION_START
+#   3354939424b4456d9802ca8333ed424a  SD_MESSAGE_SESSION_STOP
+#   b07a249cd024414a82dd00cd181378ff  SD_MESSAGE_STARTUP_FINISHED  (pseudo "reboot")
+#
+# Input format: 'journalctl -o export' emits KEY=value blocks separated by a
+# blank line, which maps directly onto awk paragraph mode (RS="", FS="\n").
+# No jq, no JSON parsing.
+# Dates: mawk (Debian's default awk) has no strftime(), so formatting is done
+# by date(1) - cached, and only for rows that survive the -n cut, to avoid
+# forking for records nobody will see.
+
+set -u
+
+JLAST_VERSION=0.1.0
+
+SESSION_START=8d45620c1a4348dbb17410da57c60c66
+SESSION_STOP=3354939424b4456d9802ca8333ed424a
+BOOT_DONE=b07a249cd024414a82dd00cd181378ff
+
+LINES=0
+USERS=""
+NOHOST=0
+NOSSH=0
+REBOOTS=0
+FULLTIME=0
+JOPTS=""
+
+usage() {
+	cat <<'EOF'
+jlast - login history from the systemd journal (for hosts without wtmp)
+
+  -n N            show the N most recent entries
+  -s SPEC         --since (e.g. "-7 days", "2026-08-01")
+  -t SPEC         --until
+  -b [ID]         limit to a boot (current by default; -b -1 = previous)
+  -D DIR          offline: journal directory
+  -f FILE         offline: a single .journal file
+  -R              do not show the host column
+  -S              skip sshd correlation (faster)
+  -B              include system startup records
+  -F              full timestamps
+  -V              print version
+  -h              this help
+
+Positional arguments filter by user name, like last(1).
+EOF
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-n) LINES="$2"; shift 2 ;;
+	-n*) LINES="${1#-n}"; shift ;;
+	-s) JOPTS="$JOPTS --since=$2"; shift 2 ;;
+	-t) JOPTS="$JOPTS --until=$2"; shift 2 ;;
+	-b)
+		if [ $# -ge 2 ] && [ "${2#-}" != "$2" ] && [ "$2" != "-" ]; then
+			JOPTS="$JOPTS -b $2"; shift 2
+		else
+			JOPTS="$JOPTS -b"; shift
+		fi ;;
+	-D) JOPTS="$JOPTS -D $2"; shift 2 ;;
+	-f) JOPTS="$JOPTS --file=$2"; shift 2 ;;
+	-R) NOHOST=1; shift ;;
+	-S) NOSSH=1; shift ;;
+	-B) REBOOTS=1; shift ;;
+	-F) FULLTIME=1; shift ;;
+	-V|--version) echo "jlast $JLAST_VERSION"; exit 0 ;;
+	-h|--help) usage; exit 0 ;;
+	--) shift; break ;;
+	-*) echo "jlast: unknown option $1" >&2; usage >&2; exit 2 ;;
+	*) USERS="$USERS $1"; shift ;;
+	esac
+done
+[ $# -gt 0 ] && USERS="$USERS $*"
+[ -n "$USERS" ] && USERS="$USERS "
+
+command -v journalctl >/dev/null 2>&1 || { echo "jlast: journalctl not found" >&2; exit 1; }
+
+# Live sessions: tells "still logged in" apart from "no logout" (crash or a
+# journal that no longer reaches back far enough to hold the stop record).
+LIVE=" "
+if command -v loginctl >/dev/null 2>&1; then
+	LIVE=" $(loginctl list-sessions --no-legend 2>/dev/null | awk '{printf "%s ", $1}')"
+fi
+
+MATCH="MESSAGE_ID=$SESSION_START MESSAGE_ID=$SESSION_STOP"
+[ "$REBOOTS" = 1 ] && MATCH="$MATCH MESSAGE_ID=$BOOT_DONE"
+
+# Two separate invocations instead of OR groups ("+"): -b/--since only attach
+# to the first group when "+" is used, which is a classic journalctl trap.
+{
+	if [ "$NOSSH" = 0 ]; then
+		# shellcheck disable=SC2086
+		journalctl -o export --output-fields=MESSAGE,_PID $JOPTS \
+			-g '^Accepted ' --case-sensitive=true \
+			_COMM=sshd _COMM=sshd-session 2>/dev/null || true
+	fi
+	# shellcheck disable=SC2086
+	journalctl -o export \
+		--output-fields=MESSAGE_ID,SESSION_ID,USER_ID,LEADER,_BOOT_ID $JOPTS \
+		$MATCH 2>/dev/null || true
+} | awk -v START="$SESSION_START" -v STOP="$SESSION_STOP" -v BOOTED="$BOOT_DONE" \
+	-v LIMIT="$LINES" -v USERS="$USERS" -v LIVE="$LIVE" \
+	-v NOHOST="$NOHOST" -v FULLTIME="$FULLTIME" '
+BEGIN { RS = ""; FS = "\n"; n = 0 }
+
+{
+	mid = ""; sid = ""; usr = ""; ldr = ""; boot = ""; t = ""; msg = ""; pid = ""
+	for (i = 1; i <= NF; i++) {
+		p = index($i, "=")
+		if (p == 0) continue
+		k = substr($i, 1, p - 1); v = substr($i, p + 1)
+		if      (k == "__REALTIME_TIMESTAMP") t = v
+		else if (k == "MESSAGE_ID")  mid = v
+		else if (k == "SESSION_ID")  sid = v
+		else if (k == "USER_ID")     usr = v
+		else if (k == "LEADER")      ldr = v
+		else if (k == "_BOOT_ID")    boot = v
+		else if (k == "MESSAGE")     msg = v
+		else if (k == "_PID")        pid = v
+	}
+	if (t == "") next
+	ts = t / 1000000
+
+	if (mid == START) {
+		n++
+		u_sid[n] = sid; u_usr[n] = (usr == "" ? "?" : usr)
+		u_ldr[n] = ldr; u_start[n] = ts; u_end[n] = ""
+		u_kind[n] = "s"
+		# SESSION_IDs are recycled - c1, c2 and the numeric counter all
+		# restart after a reboot - so open sessions are keyed by (boot, sid).
+		open[boot SUBSEP sid] = n
+	}
+	else if (mid == STOP) {
+		key = boot SUBSEP sid
+		if (key in open) { u_end[open[key]] = ts; delete open[key] }
+	}
+	else if (mid == BOOTED) {
+		n++
+		u_sid[n] = "-"; u_usr[n] = "reboot"; u_ldr[n] = ""
+		u_start[n] = ts; u_end[n] = ""; u_kind[n] = "b"
+	}
+	else if (msg ~ /^Accepted /) {
+		# "Accepted publickey for kos from 10.0.0.5 port 41234 ssh2: ..."
+		split(msg, w, " ")
+		if (w[5] == "from" && pid != "")
+			acc[pid] = acc[pid] " " ts ":" w[6]
+	}
+}
+
+function fmtdate(epoch,   cmd, out, key, spec) {
+	key = int(epoch)
+	if (key in dcache) return dcache[key]
+	spec = (FULLTIME ? "%Y-%m-%d %H:%M:%S" : "%a %b %d %H:%M")
+	cmd = "date -d @" key " +\"" spec "\" 2>/dev/null"
+	out = ""
+	cmd | getline out
+	close(cmd)
+	if (out == "") out = "@" key
+	dcache[key] = out
+	return out
+}
+
+function fmtclock(epoch,   cmd, out, key) {
+	if (FULLTIME) return fmtdate(epoch)
+	key = "c" int(epoch)
+	if (key in dcache) return dcache[key]
+	cmd = "date -d @" int(epoch) " +%H:%M 2>/dev/null"
+	out = ""
+	cmd | getline out
+	close(cmd)
+	if (out == "") out = "?"
+	dcache[key] = out
+	return out
+}
+
+function fmtdur(sec,   d, h, m) {
+	d = int(sec / 86400); sec -= d * 86400
+	h = int(sec / 3600);  sec -= h * 3600
+	m = int(sec / 60)
+	if (d > 0) return sprintf("(%d+%02d:%02d)", d, h, m)
+	return sprintf("(%02d:%02d)", h, m)
+}
+
+function ssh_host(idx,   list, cnt, j, parts, best, bestt) {
+	if (u_ldr[idx] == "" || !(u_ldr[idx] in acc)) return ""
+	cnt = split(acc[u_ldr[idx]], list, " ")
+	best = ""; bestt = 0
+	for (j = 1; j <= cnt; j++) {
+		if (list[j] == "") continue
+		split(list[j], parts, ":")
+		# PIDs get recycled, so pick the Accepted line closest to (and not
+		# after) the session start; pam_systemd runs in that same sshd
+		# process moments after authentication.
+		if (parts[1] <= u_start[idx] + 5 && parts[1] > bestt) {
+			bestt = parts[1]; best = parts[2]
+		}
+	}
+	return best
+}
+
+function live_props(sid, what,   cmd, line, p, val) {
+	cmd = "loginctl show-session " sid " -p TTY -p RemoteHost 2>/dev/null"
+	val = ""
+	while ((cmd | getline line) > 0) {
+		p = index(line, "=")
+		if (p && substr(line, 1, p - 1) == what) val = substr(line, p + 1)
+	}
+	close(cmd)
+	return val
+}
+
+END {
+	# RS="" (paragraph mode) also applies to getline from a pipe - without
+	# this, multi-line loginctl output arrives as a single record.
+	RS = "\n"
+	shown = 0
+	for (i = n; i >= 1; i--) {
+		if (USERS != "" && index(USERS, " " u_usr[i] " ") == 0) continue
+		if (LIMIT > 0 && shown >= LIMIT) break
+		shown++
+
+		sid = u_sid[i]
+		tty = ""; host = ""
+		if (u_kind[i] == "b") {
+			tty = "system"
+		} else {
+			host = ssh_host(i)
+			if (host != "") tty = "ssh"
+			if (u_end[i] == "" && index(LIVE, " " sid " ") > 0) {
+				t2 = live_props(sid, "TTY");        if (t2 != "") tty = t2
+				h2 = live_props(sid, "RemoteHost"); if (h2 != "") host = h2
+			}
+		}
+
+		if (u_end[i] != "")
+			tail = "- " fmtclock(u_end[i]) "  " fmtdur(u_end[i] - u_start[i])
+		else if (u_kind[i] == "b")
+			tail = ""
+		else if (index(LIVE, " " sid " ") > 0)
+			tail = "  still logged in"
+		else
+			tail = "  no logout (crash/rotated)"
+
+		printf "%-12.12s %5.5s %-10.10s %-16.16s %s %s\n",
+			u_usr[i], sid, tty, (NOHOST ? "" : host), fmtdate(u_start[i]), tail
+	}
+	if (shown == 0) print "jlast: no entries (check journal read permissions)" > "/dev/stderr"
+	else if (n > 0) printf "\njournal begins: %s\n", fmtdate(u_start[1]) > "/dev/stderr"
+}
+'
