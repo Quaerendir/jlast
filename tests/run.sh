@@ -3,7 +3,10 @@
 # so no real journal (and no root) is needed.
 set -u
 
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# unset CDPATH rather than the "CDPATH= cd" prefix-assignment idiom: same
+# effect (cd must not wander off if the caller exports CDPATH), but ShellCheck
+# cannot tell that idiom apart from a typo'd assignment and raises SC1007.
+here=$(unset CDPATH && cd -- "$(dirname -- "$0")" && pwd)
 root=$(dirname "$here")
 JLAST="${JLAST:-$root/jlast}"
 
