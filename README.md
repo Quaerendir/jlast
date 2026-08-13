@@ -157,6 +157,27 @@ A Python variant (3.6+, stdlib only) with the same semantics plus `--json` outpu
 Useful where Python is already present and you want structured output to pipe
 somewhere. The shell version is the reference implementation.
 
+## Working on this from Windows
+
+The repository ships a `.gitattributes` that pins everything to LF. Without it,
+`core.autocrlf=true` rewrites the shebang to `#!/bin/sh\r` on checkout and the
+script dies with `bad interpreter`. If you cloned before that file existed:
+
+```powershell
+git config --local core.autocrlf false
+git rm --cached -r . ; git reset --hard
+```
+
+Git for Windows also does not track the executable bit. If you add a script from
+there, set the mode explicitly so it stays runnable after a clone on Linux:
+
+```powershell
+git update-index --chmod=+x tests/bin/newstub
+```
+
+The test suite needs a POSIX shell; run it from WSL or Git Bash, not from
+PowerShell directly.
+
 ## Tests
 
 ```sh

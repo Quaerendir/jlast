@@ -1,0 +1,13 @@
+# Force LF on everything that is executed by a shell or an interpreter.
+# Without this, a clone/commit from Windows with core.autocrlf=true rewrites
+# the shebang to "#!/bin/sh\r" and the script dies with "bad interpreter".
+* text=auto eol=lf
+
+jlast              text eol=lf
+tests/run.sh       text eol=lf
+tests/bin/*        text eol=lf
+tests/fixtures/*   text eol=lf
+contrib/*.py       text eol=lf
+Makefile           text eol=lf
+*.yml              text eol=lf
+*.md               text eol=lf
